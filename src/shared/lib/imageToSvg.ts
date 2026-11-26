@@ -31,14 +31,10 @@ const SHAPE_TAGS = new Set([
 let maskIdCounter = 0;
 
 // --- Brand-color recolor -----------------------------------------------------
-// The rule is deliberately simple and predictable: the coloured/dark artwork is
-// painted the flat brand color, while near-white areas become fully transparent
-// — "no colour there". That white isn't just the outer background: it's also the
-// white counter of a letter knocked into a coloured tile (the "iD" in IP DEEP),
-// and the white gap a logo leaves between a stroke and its keyline. Those read
-// as transparent against their colour, so we clear them instead of tinting them
-// a light shade. We only knock white out when there's a real coloured/dark
-// subject to keep — an all-white logo is painted brand rather than vanishing.
+// Recolor artwork, including white lettering on transparent backgrounds. Only
+// knock out near-white regions enclosed by darker artwork (such as counters in
+// a coloured tile). White connected to the transparent exterior is artwork too.
+// Solid backgrounds are handled separately by removeBackground.
 
 const BRAND_RGB = hexToRgb(TARGET_COLOR);
 
@@ -55,6 +51,40 @@ const WHITE_KNOCKOUT_HI = 0.92;
 // white as something to remove rather than as the subject itself.
 const WHITE_MIN_SUBJECT = 0.01;
 
+function findExteriorLightPixels(imageData: ImageData): Uint8Array {
+  const { data, width, height } = imageData;
+  const exterior = new Uint8Array(width * height);
+  const queue = new Int32Array(width * height);
+  let head = 0, tail = 0;
+
+  const visit = (p: number) => {
+    if (exterior[p]) return;
+    const i = p * 4;
+    // Walk through empty space and light regions, but never through dark ink.
+    if (data[i + 3] > 8 && luma(data[i], data[i + 1], data[i + 2]) <= WHITE_KNOCKOUT_LO) return;
+    exterior[p] = 1;
+    queue[tail++] = p;
+  };
+
+  for (let x = 0; x < width; x++) {
+    visit(x);
+    visit((height - 1) * width + x);
+  }
+  for (let y = 0; y < height; y++) {
+    visit(y * width);
+    visit(y * width + width - 1);
+  }
+  while (head < tail) {
+    const p = queue[head++];
+    const x = p % width;
+    if (x > 0) visit(p - 1);
+    if (x + 1 < width) visit(p + 1);
+    if (p >= width) visit(p - width);
+    if (p + width < exterior.length) visit(p + width);
+  }
+  return exterior;
+}
+
 function recolorToBrandPalette(imageData: ImageData): void {
   const { data } = imageData;
   const n = data.length / 4;
@@ -67,12 +97,13 @@ function recolorToBrandPalette(imageData: ImageData): void {
     if (luma(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]) <= WHITE_KNOCKOUT_LO) subject++;
   }
   const knockoutWhite = opaque > 0 && subject / opaque >= WHITE_MIN_SUBJECT;
+  const exterior = knockoutWhite ? findExteriorLightPixels(imageData) : null;
 
   const span = WHITE_KNOCKOUT_HI - WHITE_KNOCKOUT_LO;
   for (let p = 0; p < n; p++) {
     const i = p * 4;
     if (data[i + 3] === 0) continue;
-    if (knockoutWhite) {
+    if (exterior && !exterior[p]) {
       const L = luma(data[i], data[i + 1], data[i + 2]);
       if (L >= WHITE_KNOCKOUT_HI) {
         data[i + 3] = 0; // white area → no colour

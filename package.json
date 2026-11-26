@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
+    "test": "node --test scripts/conversion.test.mjs",
     "preview": "vite preview",
     "convert": "node scripts/convert.mjs"
   },

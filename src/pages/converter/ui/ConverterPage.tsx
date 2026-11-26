@@ -35,7 +35,7 @@ export function ConverterPage() {
       <header className={styles.header}>
         <h1 className={styles.title}>SVG Converter</h1>
         <p className={styles.subtitle}>
-          Drop images anywhere or click "Select Files" to convert to SVG
+          Drop images anywhere, paste with Ctrl+V / Cmd+V, or click "Select Files"
           <br />
           <span className={styles.meta}>
             Color: <strong>#565B63</strong> &middot; Size: <strong>178×82 px</strong>

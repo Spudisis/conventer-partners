@@ -3,7 +3,7 @@
 Drops any partner logo (SVG / PNG / JPEG / WebP) onto a 178×82 card, recolors it
 to the brand grey `#565B63`, knocks the background out, and exports SVG + WebP.
 
-- **UI:** `pnpm dev` — drag & drop, per-image padding and fill method, batch ZIP download.
+- **UI:** `pnpm dev` — drag & drop, paste images with Ctrl+V / Cmd+V, per-image padding and fill method, batch ZIP download.
 - **CLI:** `pnpm convert <files-or-dirs...>` — same pipeline, no browser window.
 
 ## Script / CLI usage

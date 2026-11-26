@@ -1,6 +1,13 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
 import styles from './DropZone.module.css';
 
+const CLIPBOARD_IMAGE_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+};
+
 interface Props {
   onFiles: (files: File[]) => void;
   children: React.ReactNode;
@@ -47,18 +54,40 @@ export function DropZone({ onFiles, children }: Props) {
     [onFiles]
   );
 
+  const handlePaste = useCallback((e: ClipboardEvent) => {
+    if (e.defaultPrevented || !e.clipboardData) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+
+    const files = Array.from(e.clipboardData.files).flatMap((file, index) => {
+      const extension = CLIPBOARD_IMAGE_EXTENSIONS[file.type];
+      if (!extension && !/\.(svg|png|jpe?g|webp)$/i.test(file.name)) return [];
+      // Screenshots from the clipboard may have no filename or extension.
+      if (/\.(svg|png|jpe?g|webp)$/i.test(file.name)) return [file];
+      return [new File([file], `pasted-image-${Date.now()}-${index + 1}.${extension}`, {
+        type: file.type,
+        lastModified: file.lastModified,
+      })];
+    });
+    if (files.length === 0) return;
+    e.preventDefault();
+    onFiles(files);
+  }, [onFiles]);
+
   useEffect(() => {
     window.addEventListener('dragenter', handleDragIn);
     window.addEventListener('dragleave', handleDragOut);
     window.addEventListener('dragover', handleDrag);
     window.addEventListener('drop', handleDrop);
+    window.addEventListener('paste', handlePaste);
     return () => {
       window.removeEventListener('dragenter', handleDragIn);
       window.removeEventListener('dragleave', handleDragOut);
       window.removeEventListener('dragover', handleDrag);
       window.removeEventListener('drop', handleDrop);
+      window.removeEventListener('paste', handlePaste);
     };
-  }, [handleDrag, handleDragIn, handleDragOut, handleDrop]);
+  }, [handleDrag, handleDragIn, handleDragOut, handleDrop, handlePaste]);
 
   const handleFileSelect = () => {
     fileInputRef.current?.click();
