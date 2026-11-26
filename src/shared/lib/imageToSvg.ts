@@ -5,6 +5,7 @@ const TARGET_WIDTH = 178;
 const TARGET_HEIGHT = 82;
 const TARGET_COLOR = '#565B63';
 const TWO_TONE_OPACITY = 0.15;
+const MIN_DETAIL_OPACITY = 0.25;
 
 const SKIP_TAGS = new Set([
   'defs',
@@ -31,41 +32,134 @@ const SHAPE_TAGS = new Set([
 let maskIdCounter = 0;
 
 // --- Brand-color recolor -----------------------------------------------------
-// Recolor artwork, including white lettering on transparent backgrounds. Only
-// knock out near-white regions enclosed by darker artwork (such as counters in
-// a coloured tile). White connected to the transparent exterior is artwork too.
-// Solid backgrounds are handled separately by removeBackground.
-
+// Background removal decides what is empty. Recoloring must preserve every
+// remaining pixel, including white lettering enclosed by a darker outline.
 const BRAND_RGB = hexToRgb(TARGET_COLOR);
 
-function luma(r: number, g: number, b: number): number {
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+function recolorToBrandPalette(imageData: ImageData, preserveContrast = false): void {
+  const { data } = imageData;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue;
+    if (preserveContrast) {
+      // Flattened illustrations have dark outlines/backing behind pale text.
+      // Keep that contrast as opacity instead of merging the logo into a blob.
+      const lightness = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      data[i + 3] = Math.round(data[i + 3] * (MIN_DETAIL_OPACITY + (1 - MIN_DETAIL_OPACITY) * lightness));
+    }
+    data[i] = BRAND_RGB[0];
+    data[i + 1] = BRAND_RGB[1];
+    data[i + 2] = BRAND_RGB[2];
+  }
 }
 
-// Luminance band for the white knockout: at/under LO a pixel is solid subject,
-// at/over HI it's cleared, and the gap between is feathered so cut-out edges
-// stay smooth.
-const WHITE_KNOCKOUT_LO = 0.78;
-const WHITE_KNOCKOUT_HI = 0.92;
-// Need at least this share of (opaque) pixels to be non-white before we treat
-// white as something to remove rather than as the subject itself.
-const WHITE_MIN_SUBJECT = 0.01;
+// --- Background removal ------------------------------------------------------
+// Raster logos often arrive sitting on a solid card/background (a white box, a
+// coloured panel, …). We key that background out so the exported asset is
+// transparent instead of a filled rectangle. Detection is deliberately
+// conservative: the image border must contain a uniform colour or a repeating
+// grey checkerboard. Busy / full-bleed artwork and logos that are already
+// transparent are left untouched. Solid-background removal is colour-distance based
+// (global, not a flood fill from the edge) so the enclosed holes inside letters
+// become transparent too, with a feathered band so anti-aliased edges stay soft.
 
-function findExteriorLightPixels(imageData: ImageData): Uint8Array {
+const BG_KEY_LOW = 26; // pixels within this RGB distance of the bg are fully cleared
+const BG_KEY_HIGH = 64; // beyond this they are fully kept; the band between is feathered
+const BG_BORDER_TOL = 42; // a ring pixel counts as "background-coloured" within this
+const BG_BORDER_MATCH = 0.85; // share of opaque ring pixels that must agree on the colour
+const BG_BORDER_OPAQUE = 0.5; // share of the ring that must be opaque to bother looking
+const BG_MIN_FOREGROUND = 0.004; // need at least this share of content unlike the bg, else
+                                 // the "background" IS the subject (a solid icon) — leave it
+
+const ALPHA_OPAQUE = 128;
+const CHECKER_MIN_CONTRAST = 30;
+const CHECKER_MAX_CONTRAST = 110;
+const CHECKER_MIN_COLOUR_SHARE = 0.2;
+const CHECKER_MIN_AGREEMENT = 0.75;
+const CHECKER_MAX_CELL = 64;
+
+function colorDist(
+  r1: number, g1: number, b1: number,
+  r2: number, g2: number, b2: number,
+): number {
+  const dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+// Some PNGs contain an opaque, baked-in transparency checkerboard. Require two
+// neutral colours AND a repeating alternation on both axes before removing it.
+// Flood from the exterior so similar greys inside the artwork survive.
+function removeCheckerboardBackground(
+  imageData: ImageData,
+  ringPixels: number[],
+  bounds: { minX: number; minY: number; maxX: number; maxY: number },
+): boolean {
   const { data, width, height } = imageData;
-  const exterior = new Uint8Array(width * height);
+  const { minX, minY, maxX, maxY } = bounds;
+  const brightness = (i: number) => (data[i] + data[i + 1] + data[i + 2]) / 3;
+  const sorted = ringPixels.map(brightness).sort((a, b) => a - b);
+  let dark = sorted[Math.floor(sorted.length * 0.25)];
+  let light = sorted[Math.floor(sorted.length * 0.75)];
+  if (light - dark < CHECKER_MIN_CONTRAST) return false;
+
+  let darkCount = 0;
+  for (let pass = 0; pass < 6; pass++) {
+    let darkSum = 0, lightSum = 0;
+    darkCount = 0;
+    for (const i of ringPixels) {
+      const value = brightness(i);
+      if (Math.abs(value - dark) < Math.abs(value - light)) {
+        darkSum += value;
+        darkCount++;
+      } else {
+        lightSum += value;
+      }
+    }
+    if (darkCount === 0 || darkCount === ringPixels.length) return false;
+    dark = darkSum / darkCount;
+    light = lightSum / (ringPixels.length - darkCount);
+  }
+  if (darkCount / ringPixels.length < CHECKER_MIN_COLOUR_SHARE ||
+      darkCount / ringPixels.length > 1 - CHECKER_MIN_COLOUR_SHARE ||
+      light - dark < CHECKER_MIN_CONTRAST || light - dark > CHECKER_MAX_CONTRAST) return false;
+
+  const distance = (i: number) => Math.min(
+    colorDist(data[i], data[i + 1], data[i + 2], dark, dark, dark),
+    colorDist(data[i], data[i + 1], data[i + 2], light, light, light),
+  );
+  const match = ringPixels.filter((i) => distance(i) <= BG_BORDER_TOL).length;
+  if (match / ringPixels.length < BG_BORDER_MATCH) return false;
+
+  const row = Array.from({ length: maxX - minX + 1 }, (_, x) =>
+    brightness((minY * width + minX + x) * 4) < (dark + light) / 2);
+  const column = Array.from({ length: maxY - minY + 1 }, (_, y) =>
+    brightness(((minY + y) * width + minX) * 4) < (dark + light) / 2);
+  const repeats = (line: boolean[], shift: number, same: boolean) => {
+    let count = 0;
+    for (let i = 0; i + shift < line.length; i++) {
+      if ((line[i] === line[i + shift]) === same) count++;
+    }
+    return count / (line.length - shift) >= CHECKER_MIN_AGREEMENT;
+  };
+  const maxCell = Math.min(CHECKER_MAX_CELL, Math.floor(Math.min(row.length, column.length) / 6));
+  let checker = false;
+  for (let cell = 2; cell <= maxCell; cell++) {
+    if ([row, column].every((line) => repeats(line, cell, false) && repeats(line, 2 * cell, true))) {
+      checker = true;
+      break;
+    }
+  }
+  if (!checker) return false;
+
+  const visited = new Uint8Array(width * height);
   const queue = new Int32Array(width * height);
   let head = 0, tail = 0;
-
   const visit = (p: number) => {
-    if (exterior[p]) return;
-    const i = p * 4;
-    // Walk through empty space and light regions, but never through dark ink.
-    if (data[i + 3] > 8 && luma(data[i], data[i + 1], data[i + 2]) <= WHITE_KNOCKOUT_LO) return;
-    exterior[p] = 1;
+    if (visited[p]) return;
+    visited[p] = 1;
+    if (data[p * 4 + 3] > 8 && distance(p * 4) > BG_KEY_HIGH) return;
     queue[tail++] = p;
+    data[p * 4 + 3] = 0;
   };
-
   for (let x = 0; x < width; x++) {
     visit(x);
     visit((height - 1) * width + x);
@@ -80,76 +174,16 @@ function findExteriorLightPixels(imageData: ImageData): Uint8Array {
     if (x > 0) visit(p - 1);
     if (x + 1 < width) visit(p + 1);
     if (p >= width) visit(p - width);
-    if (p + width < exterior.length) visit(p + width);
+    if (p + width < visited.length) visit(p + width);
   }
-  return exterior;
+  return true;
 }
 
-function recolorToBrandPalette(imageData: ImageData): void {
-  const { data } = imageData;
-  const n = data.length / 4;
+type BackgroundKind = 'none' | 'solid' | 'checkerboard';
 
-  // Is there a coloured/dark subject, or is the artwork essentially all white?
-  let opaque = 0, subject = 0;
-  for (let p = 0; p < n; p++) {
-    if (data[p * 4 + 3] < 200) continue; // ignore anti-aliased edges here
-    opaque++;
-    if (luma(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]) <= WHITE_KNOCKOUT_LO) subject++;
-  }
-  const knockoutWhite = opaque > 0 && subject / opaque >= WHITE_MIN_SUBJECT;
-  const exterior = knockoutWhite ? findExteriorLightPixels(imageData) : null;
-
-  const span = WHITE_KNOCKOUT_HI - WHITE_KNOCKOUT_LO;
-  for (let p = 0; p < n; p++) {
-    const i = p * 4;
-    if (data[i + 3] === 0) continue;
-    if (exterior && !exterior[p]) {
-      const L = luma(data[i], data[i + 1], data[i + 2]);
-      if (L >= WHITE_KNOCKOUT_HI) {
-        data[i + 3] = 0; // white area → no colour
-        continue;
-      }
-      if (L > WHITE_KNOCKOUT_LO) {
-        data[i + 3] = Math.round(data[i + 3] * (1 - (L - WHITE_KNOCKOUT_LO) / span));
-      }
-    }
-    data[i] = BRAND_RGB[0];
-    data[i + 1] = BRAND_RGB[1];
-    data[i + 2] = BRAND_RGB[2];
-  }
-}
-
-// --- Background removal ------------------------------------------------------
-// Raster logos often arrive sitting on a solid card/background (a white box, a
-// coloured panel, …). We key that background out so the exported asset is
-// transparent instead of a filled rectangle. Detection is deliberately
-// conservative: a background is only removed when the image border is dominated
-// by one uniform, opaque colour. Busy / full-bleed artwork and logos that are
-// already transparent are left untouched. Removal is colour-distance based
-// (global, not a flood fill from the edge) so the enclosed holes inside letters
-// become transparent too, with a feathered band so anti-aliased edges stay soft.
-
-const BG_KEY_LOW = 26; // pixels within this RGB distance of the bg are fully cleared
-const BG_KEY_HIGH = 64; // beyond this they are fully kept; the band between is feathered
-const BG_BORDER_TOL = 42; // a ring pixel counts as "background-coloured" within this
-const BG_BORDER_MATCH = 0.85; // share of opaque ring pixels that must agree on the colour
-const BG_BORDER_OPAQUE = 0.5; // share of the ring that must be opaque to bother looking
-const BG_MIN_FOREGROUND = 0.004; // need at least this share of content unlike the bg, else
-                                 // the "background" IS the subject (a solid icon) — leave it
-
-const ALPHA_OPAQUE = 128;
-
-function colorDist(
-  r1: number, g1: number, b1: number,
-  r2: number, g2: number, b2: number,
-): number {
-  const dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
-  return Math.sqrt(dr * dr + dg * dg + db * db);
-}
-
-function removeBackground(imageData: ImageData): void {
+function removeBackground(imageData: ImageData): BackgroundKind {
   const { data, width, height } = imageData;
-  if (width < 3 || height < 3) return;
+  if (width < 3 || height < 3) return 'none';
 
   // The artwork rarely fills the whole canvas — exported SVGs clip/inset it, so
   // the real edges are transparent. Find the bounding box of the opaque content
@@ -166,9 +200,9 @@ function removeBackground(imageData: ImageData): void {
       }
     }
   }
-  if (maxX < 0) return; // nothing opaque
+  if (maxX < 0) return 'none'; // nothing opaque
   const bw = maxX - minX + 1, bh = maxY - minY + 1;
-  if (bw < 3 || bh < 3) return;
+  if (bw < 3 || bh < 3) return 'none';
 
   // A ring just inside the content box — a couple percent thick, but at least a
   // pixel. A genuine background fills this ring with one uniform colour.
@@ -179,6 +213,7 @@ function removeBackground(imageData: ImageData): void {
 
   // Average colour of the opaque ring pixels — our background estimate.
   let sumR = 0, sumG = 0, sumB = 0, opaque = 0, total = 0;
+  const ringPixels: number[] = [];
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
       if (!onRing(x, y)) continue;
@@ -186,10 +221,13 @@ function removeBackground(imageData: ImageData): void {
       const i = (y * width + x) * 4;
       if (data[i + 3] < ALPHA_OPAQUE) continue;
       opaque++;
+      ringPixels.push(i);
       sumR += data[i]; sumG += data[i + 1]; sumB += data[i + 2];
     }
   }
-  if (total === 0 || opaque / total < BG_BORDER_OPAQUE) return; // ring not a solid fill
+  if (total === 0 || opaque / total < BG_BORDER_OPAQUE) return 'none'; // ring not a solid fill
+
+  if (removeCheckerboardBackground(imageData, ringPixels, { minX, minY, maxX, maxY })) return 'checkerboard';
 
   const bgR = sumR / opaque, bgG = sumG / opaque, bgB = sumB / opaque;
 
@@ -204,7 +242,7 @@ function removeBackground(imageData: ImageData): void {
       if (colorDist(data[i], data[i + 1], data[i + 2], bgR, bgG, bgB) <= BG_BORDER_TOL) match++;
     }
   }
-  if (match / opaque < BG_BORDER_MATCH) return; // no clear single-colour background
+  if (match / opaque < BG_BORDER_MATCH) return 'none'; // no clear single-colour background
 
   // Guard: make sure there's an actual subject sitting on this background. If
   // almost every opaque pixel matches the ring colour, the "background" is the
@@ -217,7 +255,7 @@ function removeBackground(imageData: ImageData): void {
     contentOpaque++;
     if (colorDist(data[i], data[i + 1], data[i + 2], bgR, bgG, bgB) >= BG_KEY_HIGH) foreground++;
   }
-  if (contentOpaque === 0 || foreground / contentOpaque < BG_MIN_FOREGROUND) return;
+  if (contentOpaque === 0 || foreground / contentOpaque < BG_MIN_FOREGROUND) return 'none';
 
   // Clear the background colour wherever it appears (globally, so the holes
   // inside letters go transparent too), feathering the transition band so the
@@ -233,6 +271,7 @@ function removeBackground(imageData: ImageData): void {
       data[i + 3] = Math.round(data[i + 3] * ((d - BG_KEY_LOW) / span));
     }
   }
+  return 'solid';
 }
 
 // Padding auto-added (per side) where content sits flush. The card is much
@@ -669,8 +708,8 @@ function rasterToMonochromeSvg(
       // transparent, then recolor what remains to the brand palette, keeping
       // alpha so edges stay smooth.
       const imageData = ctx.getImageData(0, 0, canvasW, canvasH);
-      removeBackground(imageData);
-      recolorToBrandPalette(imageData);
+      const background = removeBackground(imageData);
+      recolorToBrandPalette(imageData, background === 'checkerboard');
       ctx.putImageData(imageData, 0, 0);
 
       const dataUrl = canvas.toDataURL('image/png');

@@ -45,6 +45,10 @@ through the pixel pipeline, which removes solid backgrounds on its own):
 - `foreground` — drop the background shape, keep only the artwork
 - `two-tone` — background at 15% opacity behind full-strength artwork
 
+The pixel pipeline preserves white artwork and also detects baked-in grey
+checkerboard backgrounds. For those flattened illustrations, it retains internal
+contrast through opacity in the brand colour so lettering and outlines stay readable.
+
 ### For agents
 
 ```

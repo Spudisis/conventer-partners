@@ -54,6 +54,26 @@ async function convertFixture(kind) {
       ctx.fillStyle = 'white';
       ctx.fillRect(0, 0, 178, 82);
     }
+    if (kind === 'black-background') {
+      ctx.fillStyle = 'black';
+      ctx.fillRect(0, 0, 178, 82);
+    }
+    if (kind === 'checkerboard' || kind === 'stripes') {
+      for (let y = 0; y < 82; y++) {
+        for (let x = 0; x < 178; x++) {
+          const row = kind === 'checkerboard' ? Math.floor(y / 4) : 0;
+          const shade = (Math.floor(x / 4) + row) % 2 === 0 ? 130 : 194;
+          // Deterministic noise models compression in a flattened checkerboard.
+          const value = shade + ((x * 17 + y * 11) % 9) - 4;
+          ctx.fillStyle = `rgb(${value}, ${value}, ${value})`;
+          ctx.fillRect(x, y, 1, 1);
+        }
+      }
+      ctx.fillStyle = 'black';
+      ctx.fillRect(15, 20, 145, 45);
+      ctx.fillStyle = 'rgb(130, 130, 130)';
+      ctx.fillRect(50, 30, 20, 20);
+    }
     if (kind === 'enclosed-white') {
       ctx.fillStyle = 'black';
       ctx.beginPath();
@@ -67,14 +87,19 @@ async function convertFixture(kind) {
       ctx.fillStyle = kind === 'all-white' ? 'white' : 'black';
       ctx.fillRect(20, 25, 25, 30);
     }
-    if (kind === 'transparent-mixed' || kind === 'all-white') {
+    if (['transparent-mixed', 'all-white', 'outlined-white', 'black-background', 'checkerboard'].includes(kind)) {
       ctx.fillStyle = 'white';
       ctx.fillRect(90, 25, 60, 30);
+      if (kind === 'outlined-white' || kind === 'black-background') {
+        ctx.strokeStyle = '#999';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(90, 25, 60, 30);
+      }
     }
     const png = canvas.toDataURL('image/png');
-    const hybrid = kind === 'hybrid-svg';
+    const hybrid = kind === 'hybrid-svg' || kind === 'checkerboard';
     // Like the reported logo: a raster mark and separate white vector lettering.
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="178" height="82"><image href="${png}" width="178" height="82"/><path fill="white" d="M90 25h60v30H90z"/></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="178" height="82"><image href="${png}" width="178" height="82"/>${kind === 'hybrid-svg' ? '<path fill="white" d="M90 25h60v30H90z"/>' : ''}</svg>`;
     const result = await window.__converter.convert({
       name: hybrid ? 'logo.svg' : 'logo.png',
       mime: hybrid ? 'image/svg+xml' : 'image/png',
@@ -96,6 +121,7 @@ async function convertFixture(kind) {
       samples[format] = Object.fromEntries(Object.entries({
         mark: [32, 40], lettering: [120, 40], empty: [170, 5],
         counter: [40, 41], ring: [60, 41],
+        backgroundLight: [172, 5],
       }).map(([name, [x, y]]) => [name, Array.from(ctx.getImageData(x, y, 1, 1).data)]));
     }
     return samples;
@@ -107,7 +133,7 @@ function assertBrand(pixel) {
   [86, 91, 99].forEach((channel, i) => assert.ok(Math.abs(channel - pixel[i]) <= 5));
 }
 
-for (const kind of ['hybrid-svg', 'transparent-mixed', 'all-white']) {
+for (const kind of ['hybrid-svg', 'transparent-mixed', 'all-white', 'outlined-white']) {
   test(`${kind}: preserves white artwork in SVG and WebP`, async () => {
     for (const samples of Object.values(await convertFixture(kind))) {
       assertBrand(samples.mark);
@@ -124,10 +150,35 @@ test('removes a solid white background', async () => {
   }
 });
 
-test('preserves knockout of enclosed white counters', async () => {
+test('preserves enclosed white artwork instead of treating it as empty space', async () => {
   for (const samples of Object.values(await convertFixture('enclosed-white'))) {
     assertBrand(samples.ring);
-    assert.equal(samples.counter[3], 0);
+    assertBrand(samples.counter);
     assert.equal(samples.empty[3], 0);
+  }
+});
+
+test('removes a black background without losing outlined white lettering', async () => {
+  for (const samples of Object.values(await convertFixture('black-background'))) {
+    assertBrand(samples.lettering);
+    assert.equal(samples.empty[3], 0);
+  }
+});
+
+test('removes a noisy baked-in checkerboard and preserves internal contrast', async () => {
+  for (const samples of Object.values(await convertFixture('checkerboard'))) {
+    assertBrand(samples.lettering);
+    assert.equal(samples.empty[3], 0);
+    assert.equal(samples.backgroundLight[3], 0);
+    assert.ok(samples.mark[3] >= 60 && samples.mark[3] <= 70);
+    // A similar grey inside the dark outline belongs to the logo.
+    assert.ok(samples.ring[3] > 140);
+  }
+});
+
+test('does not mistake non-checkerboard artwork for a transparency grid', async () => {
+  for (const samples of Object.values(await convertFixture('stripes'))) {
+    assertBrand(samples.empty);
+    assertBrand(samples.backgroundLight);
   }
 });
