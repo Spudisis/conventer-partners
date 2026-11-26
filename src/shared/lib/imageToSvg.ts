@@ -5,7 +5,9 @@ const TARGET_WIDTH = 178;
 const TARGET_HEIGHT = 82;
 const TARGET_COLOR = '#565B63';
 const TWO_TONE_OPACITY = 0.15;
-const MIN_DETAIL_OPACITY = 0.25;
+const DARK_BACKING_CLEAR_LUMA = 0.2;
+const DARK_BACKING_KEEP_LUMA = 0.55;
+const DARK_BACKING_MIN_LIGHT_SHARE = 0.25;
 
 const SKIP_TAGS = new Set([
   'defs',
@@ -36,15 +38,28 @@ let maskIdCounter = 0;
 // remaining pixel, including white lettering enclosed by a darker outline.
 const BRAND_RGB = hexToRgb(TARGET_COLOR);
 
-function recolorToBrandPalette(imageData: ImageData, preserveContrast = false): void {
+function recolorToBrandPalette(imageData: ImageData, removeDarkBacking = false): void {
   const { data } = imageData;
+  const lightness = (i: number) => (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+  if (removeDarkBacking) {
+    // Only key dark backing when there is substantial light/coloured artwork
+    // to keep. An entirely dark logo on a checkerboard must survive unchanged.
+    let opaque = 0, light = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < ALPHA_OPAQUE) continue;
+      opaque++;
+      if (lightness(i) >= DARK_BACKING_KEEP_LUMA) light++;
+    }
+    removeDarkBacking = opaque > 0 && light / opaque >= DARK_BACKING_MIN_LIGHT_SHARE;
+  }
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] === 0) continue;
-    if (preserveContrast) {
-      // Flattened illustrations have dark outlines/backing behind pale text.
-      // Keep that contrast as opacity instead of merging the logo into a blob.
-      const lightness = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
-      data[i + 3] = Math.round(data[i + 3] * (MIN_DETAIL_OPACITY + (1 - MIN_DETAIL_OPACITY) * lightness));
+    if (removeDarkBacking) {
+      // Dark outlines/backplates become empty space, not a pale grey panel.
+      const coverage = Math.max(0, Math.min(1,
+        (lightness(i) - DARK_BACKING_CLEAR_LUMA) / (DARK_BACKING_KEEP_LUMA - DARK_BACKING_CLEAR_LUMA),
+      ));
+      data[i + 3] = Math.round(data[i + 3] * coverage);
     }
     data[i] = BRAND_RGB[0];
     data[i + 1] = BRAND_RGB[1];

@@ -46,8 +46,9 @@ through the pixel pipeline, which removes solid backgrounds on its own):
 - `two-tone` — background at 15% opacity behind full-strength artwork
 
 The pixel pipeline preserves white artwork and also detects baked-in grey
-checkerboard backgrounds. For those flattened illustrations, it retains internal
-contrast through opacity in the brand colour so lettering and outlines stay readable.
+checkerboard backgrounds. For flattened illustrations with light/coloured artwork
+on dark backing, it also clears that backing instead of tinting it pale grey.
+Entirely dark logos are preserved.
 
 ### For agents
 

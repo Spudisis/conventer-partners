@@ -58,10 +58,10 @@ async function convertFixture(kind) {
       ctx.fillStyle = 'black';
       ctx.fillRect(0, 0, 178, 82);
     }
-    if (kind === 'checkerboard' || kind === 'stripes') {
+    if (kind.startsWith('checkerboard') || kind === 'stripes') {
       for (let y = 0; y < 82; y++) {
         for (let x = 0; x < 178; x++) {
-          const row = kind === 'checkerboard' ? Math.floor(y / 4) : 0;
+          const row = kind.startsWith('checkerboard') ? Math.floor(y / 4) : 0;
           const shade = (Math.floor(x / 4) + row) % 2 === 0 ? 130 : 194;
           // Deterministic noise models compression in a flattened checkerboard.
           const value = shade + ((x * 17 + y * 11) % 9) - 4;
@@ -90,6 +90,12 @@ async function convertFixture(kind) {
     if (['transparent-mixed', 'all-white', 'outlined-white', 'black-background', 'checkerboard'].includes(kind)) {
       ctx.fillStyle = 'white';
       ctx.fillRect(90, 25, 60, 30);
+      if (kind === 'checkerboard') {
+        ctx.fillStyle = '#ffdc00';
+        ctx.fillRect(90, 25, 20, 30);
+        ctx.fillStyle = 'black';
+        ctx.fillRect(112, 35, 4, 10);
+      }
       if (kind === 'outlined-white' || kind === 'black-background') {
         ctx.strokeStyle = '#999';
         ctx.lineWidth = 2;
@@ -97,7 +103,7 @@ async function convertFixture(kind) {
       }
     }
     const png = canvas.toDataURL('image/png');
-    const hybrid = kind === 'hybrid-svg' || kind === 'checkerboard';
+    const hybrid = kind === 'hybrid-svg' || kind.startsWith('checkerboard');
     // Like the reported logo: a raster mark and separate white vector lettering.
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="178" height="82"><image href="${png}" width="178" height="82"/>${kind === 'hybrid-svg' ? '<path fill="white" d="M90 25h60v30H90z"/>' : ''}</svg>`;
     const result = await window.__converter.convert({
@@ -122,6 +128,7 @@ async function convertFixture(kind) {
         mark: [32, 40], lettering: [120, 40], empty: [170, 5],
         counter: [40, 41], ring: [60, 41],
         backgroundLight: [172, 5],
+        backing: [80, 40], letterHole: [114, 40], yellow: [100, 40],
       }).map(([name, [x, y]]) => [name, Array.from(ctx.getImageData(x, y, 1, 1).data)]));
     }
     return samples;
@@ -165,14 +172,26 @@ test('removes a black background without losing outlined white lettering', async
   }
 });
 
-test('removes a noisy baked-in checkerboard and preserves internal contrast', async () => {
+test('removes checkerboard and dark backing instead of leaving a pale grey plate', async () => {
   for (const samples of Object.values(await convertFixture('checkerboard'))) {
     assertBrand(samples.lettering);
     assert.equal(samples.empty[3], 0);
     assert.equal(samples.backgroundLight[3], 0);
-    assert.ok(samples.mark[3] >= 60 && samples.mark[3] <= 70);
+    assert.equal(samples.mark[3], 0);
+    assert.equal(samples.backing[3], 0);
+    assert.equal(samples.letterHole[3], 0);
+    assertBrand(samples.yellow);
     // A similar grey inside the dark outline belongs to the logo.
     assert.ok(samples.ring[3] > 140);
+  }
+});
+
+test('preserves an entirely dark logo after clearing its checkerboard', async () => {
+  for (const samples of Object.values(await convertFixture('checkerboard-dark'))) {
+    assertBrand(samples.mark);
+    assertBrand(samples.backing);
+    assert.equal(samples.empty[3], 0);
+    assert.equal(samples.backgroundLight[3], 0);
   }
 });
 
