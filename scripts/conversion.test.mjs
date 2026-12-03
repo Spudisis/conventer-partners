@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -201,3 +202,75 @@ test('does not mistake non-checkerboard artwork for a transparency grid', async 
     assertBrand(samples.backgroundLight);
   }
 });
+
+async function convertLogo(fixture, raster = false, backdrop = false) {
+  const source = await readFile(new URL(`fixtures/${fixture}`, import.meta.url));
+  return page.evaluate(async ({ base64, fixture, raster, backdrop }) => {
+    let mime = fixture.endsWith('.svg') ? 'image/svg+xml' : 'image/png';
+    const source = new Image();
+    source.src = `data:${mime};base64,${base64}`;
+    await source.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = source.naturalWidth;
+    canvas.height = source.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (raster) {
+      if (backdrop) {
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(source, 0, 0);
+      base64 = canvas.toDataURL('image/png').split(',')[1];
+      mime = 'image/png';
+    }
+    const result = await window.__converter.convert({
+      name: mime === 'image/png' ? 'logo.png' : fixture, mime, base64, fill: 'default',
+      padding: { top: 0, right: 0, bottom: 0, left: 0 }, webpScale: 3,
+    });
+    const points = fixture === 'house.png' ? {
+      frameTop: [256, 8], frameSide: [8, 256], frameBottom: [256, 503],
+      corner: [2, 2], backing: [70, 256], house: [150, 300], door: [256, 300],
+    } : {
+      backing: [15, 60], letterG: [38, 59], counterG: [60, 59],
+      blackText: [151, 51], orangeText: [339, 40], empty: [130, 10],
+    };
+    const scale = Math.min(178 / source.naturalWidth, 82 / source.naturalHeight);
+    const offX = (178 - source.naturalWidth * scale) / 2;
+    const offY = (82 - source.naturalHeight * scale) / 2;
+    canvas.width = 534;
+    canvas.height = 246;
+    const samples = {};
+    for (const [format, url] of Object.entries({
+      svg: `data:image/svg+xml;base64,${btoa(result.svg)}`,
+      webp: `data:image/webp;base64,${result.webpBase64}`,
+    })) {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      ctx.clearRect(0, 0, 534, 246);
+      ctx.drawImage(img, 0, 0, 534, 246);
+      samples[format] = Object.fromEntries(Object.entries(points).map(([name, [x, y]]) =>
+        [name, Array.from(ctx.getImageData(Math.floor((offX + x * scale) * 3), Math.floor((offY + y * scale) * 3), 1, 1).data)]));
+    }
+    return { samples, svg: result.svg };
+  }, { base64: source.toString('base64'), fixture, raster, backdrop });
+}
+
+test('house: preserves the rounded frame, house and transparent door', async () => {
+  const { samples } = await convertLogo('house.png');
+  for (const pixels of Object.values(samples)) {
+    for (const key of ['frameTop', 'frameSide', 'frameBottom', 'house']) assertBrand(pixels[key]);
+    for (const key of ['corner', 'backing', 'door']) assert.equal(pixels[key][3], 0, key);
+  }
+});
+
+for (const mode of ['vector', 'raster', 'white-backdrop']) {
+  test(`GlobalProxy (${mode}): preserves G as a cutout and keeps both text colours`, async () => {
+    const { samples, svg } = await convertLogo('globalproxy.svg', mode !== 'vector', mode === 'white-backdrop');
+    if (mode === 'vector') assert.ok(!svg.includes('<image'), 'Vector artwork must remain vector');
+    for (const pixels of Object.values(samples)) {
+      for (const key of ['backing', 'counterG', 'blackText', 'orangeText']) assertBrand(pixels[key]);
+      for (const key of ['letterG', 'empty']) assert.equal(pixels[key][3], 0, key);
+    }
+  });
+}

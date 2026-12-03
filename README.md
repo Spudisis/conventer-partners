@@ -50,6 +50,13 @@ checkerboard backgrounds. For flattened illustrations with light/coloured artwor
 on dark backing, it also clears that backing instead of tinting it pale grey.
 Entirely dark logos are preserved.
 
+Default conversion also preserves contrasting inset marks on badges: a letter
+inside a coloured panel becomes a transparent cutout instead of merging into
+the panel. For nested raster badges (panel → artwork → inset detail), the outer
+silhouette becomes a rounded frame and the detail stays transparent. Native SVG
+badges use local masks and keep their vector geometry; separate lettering is
+recoloured normally. Neutral white artwork continues to be preserved.
+
 ### For agents
 
 ```

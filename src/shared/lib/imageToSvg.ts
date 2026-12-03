@@ -82,6 +82,7 @@ const BG_KEY_HIGH = 64; // beyond this they are fully kept; the band between is 
 const BG_BORDER_TOL = 42; // a ring pixel counts as "background-coloured" within this
 const BG_BORDER_MATCH = 0.85; // share of opaque ring pixels that must agree on the colour
 const BG_BORDER_OPAQUE = 0.5; // share of the ring that must be opaque to bother looking
+const BG_WHITE_BORDER_MATCH = 0.65; // relaxed only when all four corners are white
 const BG_MIN_FOREGROUND = 0.004; // need at least this share of content unlike the bg, else
                                  // the "background" IS the subject (a solid icon) — leave it
 
@@ -91,6 +92,173 @@ const CHECKER_MAX_CONTRAST = 110;
 const CHECKER_MIN_COLOUR_SHARE = 0.2;
 const CHECKER_MIN_AGREEMENT = 0.75;
 const CHECKER_MAX_CELL = 64;
+const BADGE_FRAME_RATIO = 0.035;
+const BADGE_MIN_REGION_SHARE = 0.0004;
+const BADGE_MAX_REGIONS = 4096;
+const BADGE_MAX_ASPECT = 2;
+const BADGE_MIN_COVERAGE = 0.35;
+const BADGE_MAX_DARK_CHANNEL = 190;
+const BADGE_CORNER_ALPHA = 220;
+const BADGE_CHROMA = 40;
+
+interface ColourRegion {
+  start: number;
+  size: number;
+  rgb: [number, number, number];
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  parent: number;
+}
+
+const isChromatic = (rgb: number[]) => Math.max(...rgb) - Math.min(...rgb) > BADGE_CHROMA;
+
+// Recolouring neighbouring fills identically hides inset marks. Recognise
+// enclosed colour regions on transparent badges before removing their backing.
+// Two layers become a filled badge with a knockout mark (G); three layers keep
+// the outer silhouette as a frame, then alternate artwork and holes (house).
+function preserveRasterBadgeDetails(imageData: ImageData): boolean {
+  const { data, width, height } = imageData;
+  const n = width * height;
+  const labels = new Int32Array(n).fill(-1);
+  const queue = new Int32Array(n);
+  const regions: ColourRegion[] = [];
+  const neighbours = (p: number, visit: (q: number) => void) => {
+    if (p % width > 0) visit(p - 1);
+    if (p % width + 1 < width) visit(p + 1);
+    if (p >= width) visit(p - width);
+    if (p + width < n) visit(p + width);
+  };
+  for (let start = 0; start < n; start++) {
+    if (labels[start] !== -1 || data[start * 4 + 3] < ALPHA_OPAQUE) continue;
+    // Busy photos/gradients are not flat-colour badges.
+    if (regions.length === BADGE_MAX_REGIONS) return false;
+    const rgb: [number, number, number] = [data[start * 4], data[start * 4 + 1], data[start * 4 + 2]];
+    const id = regions.length;
+    const region: ColourRegion = { start, size: 0, rgb, minX: width, minY: height, maxX: -1, maxY: -1, parent: -1 };
+    let sumR = 0, sumG = 0, sumB = 0;
+    let head = 0, tail = 0;
+    const visit = (p: number) => {
+      const i = p * 4;
+      if (labels[p] !== -1 || data[i + 3] < ALPHA_OPAQUE ||
+          colorDist(data[i], data[i + 1], data[i + 2], ...rgb) > BG_BORDER_TOL) return;
+      labels[p] = id;
+      queue[tail++] = p;
+    };
+    visit(start);
+    while (head < tail) {
+      const p = queue[head++];
+      sumR += data[p * 4]; sumG += data[p * 4 + 1]; sumB += data[p * 4 + 2];
+      const x = p % width, y = Math.floor(p / width);
+      region.minX = Math.min(region.minX, x);
+      region.maxX = Math.max(region.maxX, x);
+      region.minY = Math.min(region.minY, y);
+      region.maxY = Math.max(region.maxY, y);
+      neighbours(p, visit);
+    }
+    region.size = tail;
+    region.rgb = [sumR / tail, sumG / tail, sumB / tail];
+    regions.push(region);
+  }
+  const significant = regions.map((_, id) => id).filter((id) => regions[id].size >= Math.max(12, n * BADGE_MIN_REGION_SHARE));
+  const visited = new Uint32Array(n);
+  let pass = 0;
+  // BBox containment alone is insufficient: an open C-shaped mark must not
+  // turn a nearby, disconnected letter into a hole. Verify actual enclosure.
+  const encloses = (outer: number, inner: number) => {
+    const a = regions[outer], b = regions[inner];
+    if (b.minX <= a.minX || b.maxX >= a.maxX || b.minY <= a.minY || b.maxY >= a.maxY) return false;
+    pass++;
+    let head = 0, tail = 0, escaped = false;
+    const visit = (p: number) => {
+      if (visited[p] === pass || labels[p] === outer) return;
+      visited[p] = pass;
+      const x = p % width, y = Math.floor(p / width);
+      if (x <= a.minX || x >= a.maxX || y <= a.minY || y >= a.maxY) { escaped = true; return; }
+      queue[tail++] = p;
+    };
+    visit(b.start);
+    while (head < tail && !escaped) neighbours(queue[head++], visit);
+    return !escaped;
+  };
+  for (const id of significant) {
+    const parents = significant.filter((other) => other !== id && encloses(other, id));
+    parents.sort((a, b) => {
+      const area = (r: ColourRegion) => (r.maxX - r.minX + 1) * (r.maxY - r.minY + 1);
+      return area(regions[a]) - area(regions[b]);
+    });
+    regions[id].parent = parents[0] ?? -1;
+  }
+  let changed = false;
+  for (const rootId of significant) {
+    const root = regions[rootId];
+    if (root.parent !== -1 || Math.max(...root.rgb) > BADGE_MAX_DARK_CHANNEL) continue;
+    const bw = root.maxX - root.minX + 1, bh = root.maxY - root.minY + 1;
+    if (bw / bh < 1 / BADGE_MAX_ASPECT || bw / bh > BADGE_MAX_ASPECT || root.size / (bw * bh) < BADGE_MIN_COVERAGE) continue;
+    // A flat rectangular full-canvas background is still a background. Badges
+    // have transparent corners around their rounded/curved outer silhouette.
+    if ([root.minY * width + root.minX, root.minY * width + root.maxX,
+      root.maxY * width + root.minX, root.maxY * width + root.maxX]
+      .some((p) => data[p * 4 + 3] > BADGE_CORNER_ALPHA)) continue;
+    const children = significant.filter((id) => regions[id].parent === rootId);
+    if (!children.some((id) => isChromatic(regions[id].rgb) || isChromatic(root.rgb))) continue;
+    const levels = new Map<number, number>([[rootId, 0]]);
+    for (let depth = 1; depth <= significant.length; depth++) {
+      const layer = significant.filter((id) => levels.get(regions[id].parent) === depth - 1);
+      if (!layer.length) break;
+      layer.forEach((id) => levels.set(id, depth));
+    }
+    const framed = [...levels.values()].some((depth) => depth >= 2);
+    const stroke = Math.max(1, Math.min(bw, bh) * BADGE_FRAME_RATIO);
+    // Distance from the original alpha silhouette, before cutting internal
+    // regions, gives an inset outline that follows the original rounded corners.
+    const distance = new Float32Array(n);
+    if (framed) {
+      for (let p = 0; p < n; p++) distance[p] = data[p * 4 + 3] >= ALPHA_OPAQUE ? n : 0;
+      for (let p = 0; p < n; p++) {
+        const x = p % width;
+        distance[p] = Math.min(distance[p], x === 0 || p < width ? 1 : n,
+          x > 0 ? distance[p - 1] + 1 : n, p >= width ? distance[p - width] + 1 : n,
+          x > 0 && p >= width ? distance[p - width - 1] + Math.SQRT2 : n,
+          x + 1 < width && p >= width ? distance[p - width + 1] + Math.SQRT2 : n);
+      }
+      for (let p = n - 1; p >= 0; p--) {
+        const x = p % width;
+        distance[p] = Math.min(distance[p], x === width - 1 || p >= n - width ? 1 : n,
+          x + 1 < width ? distance[p + 1] + 1 : n, p + width < n ? distance[p + width] + 1 : n,
+          x > 0 && p + width < n ? distance[p + width - 1] + Math.SQRT2 : n,
+          x + 1 < width && p + width < n ? distance[p + width + 1] + Math.SQRT2 : n);
+      }
+    }
+    const palette = [...levels.keys()];
+    for (let y = root.minY; y <= root.maxY; y++) {
+      for (let x = root.minX; x <= root.maxX; x++) {
+        const p = y * width + x, i = p * 4;
+        if (data[i + 3] === 0) continue;
+        let id = labels[p];
+        if (!levels.has(id)) {
+          // Classify small anti-alias bands with the nearest significant fill.
+          id = palette.reduce((best, candidate) =>
+            colorDist(data[i], data[i + 1], data[i + 2], ...regions[candidate].rgb) <
+            colorDist(data[i], data[i + 1], data[i + 2], ...regions[best].rgb) ? candidate : best);
+        }
+        const depth = levels.get(id)!;
+        if (depth === 0 && framed) {
+          data[i + 3] = Math.round(data[i + 3] * Math.max(0, Math.min(1, stroke + 0.5 - distance[p])));
+        } else if (depth % 2 === (framed ? 0 : 1)) {
+          const parent = regions[regions[id].parent];
+          if (!parent) continue;
+          const d = colorDist(data[i], data[i + 1], data[i + 2], ...regions[id].rgb);
+          const contrast = colorDist(...parent.rgb, ...regions[id].rgb);
+          data[i + 3] = Math.round(data[i + 3] * Math.max(0, Math.min(1, (d - BG_KEY_LOW) / (contrast - BG_KEY_LOW))));
+        }
+      }
+    }
+    changed = true;
+  }
+  return changed;
+}
 
 function colorDist(
   r1: number, g1: number, b1: number,
@@ -244,7 +412,7 @@ function removeBackground(imageData: ImageData): BackgroundKind {
 
   if (removeCheckerboardBackground(imageData, ringPixels, { minX, minY, maxX, maxY })) return 'checkerboard';
 
-  const bgR = sumR / opaque, bgG = sumG / opaque, bgB = sumB / opaque;
+  let bgR = sumR / opaque, bgG = sumG / opaque, bgB = sumB / opaque;
 
   // Only proceed if the ring is genuinely uniform (one background colour),
   // otherwise we'd be punching holes in real artwork.
@@ -257,7 +425,17 @@ function removeBackground(imageData: ImageData): BackgroundKind {
       if (colorDist(data[i], data[i + 1], data[i + 2], bgR, bgG, bgB) <= BG_BORDER_TOL) match++;
     }
   }
-  if (match / opaque < BG_BORDER_MATCH) return 'none'; // no clear single-colour background
+  if (match / opaque < BG_BORDER_MATCH) {
+    // A badge can touch one edge of an otherwise white canvas. Require all
+    // four corners to agree on white before accepting this less uniform ring.
+    const corners = [minY * width + minX, minY * width + maxX,
+      maxY * width + minX, maxY * width + maxX].map((p) => p * 4);
+    if (!corners.every((i) => data[i + 3] >= ALPHA_OPAQUE &&
+      Math.min(data[i], data[i + 1], data[i + 2]) >= 245)) return 'none';
+    bgR = 255; bgG = 255; bgB = 255;
+    if (ringPixels.filter((i) => colorDist(data[i], data[i + 1], data[i + 2], bgR, bgG, bgB) <= BG_BORDER_TOL)
+      .length / opaque < BG_WHITE_BORDER_MATCH) return 'none';
+  }
 
   // Guard: make sure there's an actual subject sitting on this background. If
   // almost every opaque pixel matches the ring colour, the "background" is the
@@ -483,7 +661,102 @@ function wrapInOuter(innerSvgString: string, extraDefs = '', gAttrs = ''): strin
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${TARGET_WIDTH}px" height="${TARGET_HEIGHT}px" viewBox="0 0 ${TARGET_WIDTH} ${TARGET_HEIGHT}">${defs}${body}</svg>`;
 }
 
+// Keep native SVG geometry: a local luminance mask separates inset marks from
+// their panels without removing unrelated lettering elsewhere in the logo.
+function preserveVectorBadgeDetails(svg: Element): void {
+  const ns = 'http://www.w3.org/2000/svg';
+  const matrixAttribute = (m: DOMMatrix | SVGMatrix) => `matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f})`;
+  const original = Array.from(svg.querySelectorAll('*'));
+  const probe = document.importNode(svg, true) as unknown as SVGSVGElement;
+  probe.style.position = 'absolute';
+  probe.style.visibility = 'hidden';
+  probe.style.pointerEvents = 'none';
+  document.body.appendChild(probe);
+  try {
+    const rootMatrix = probe.getCTM();
+    if (!rootMatrix) return;
+    const shapes = Array.from(probe.querySelectorAll('*')).flatMap((el, index) => {
+      if (!(el instanceof SVGGeometryElement) || !isVisibleCandidate(el, probe)) return [];
+      const style = getComputedStyle(el);
+      const rgb = style.fill.match(/^rgb\(\s*(\d+)[, ]+\s*(\d+)[, ]+\s*(\d+)\s*\)$/)?.slice(1).map(Number);
+      const ctm = el.getCTM();
+      if (!rgb || !ctm || style.display === 'none' || Number(style.fillOpacity) < 1 || Number(style.opacity) < 1) return [];
+      const box = el.getBBox();
+      if (box.width <= 0 || box.height <= 0) return [];
+      const matrix = rootMatrix.inverse().multiply(ctm);
+      const corners = [[box.x, box.y], [box.x + box.width, box.y],
+        [box.x, box.y + box.height], [box.x + box.width, box.y + box.height]]
+        .map(([x, y]) => new DOMPoint(x, y).matrixTransform(matrix));
+      return [{ el, original: original[index], rgb, matrix, parent: -1,
+        minX: Math.min(...corners.map((p) => p.x)), maxX: Math.max(...corners.map((p) => p.x)),
+        minY: Math.min(...corners.map((p) => p.y)), maxY: Math.max(...corners.map((p) => p.y)) }];
+    });
+    for (let i = 0; i < shapes.length; i++) {
+      const b = shapes[i];
+      for (let j = i - 1; j >= 0; j--) {
+        const a = shapes[j];
+        if (b.minX <= a.minX || b.maxX >= a.maxX || b.minY <= a.minY || b.maxY >= a.maxY ||
+            colorDist(...a.rgb as [number, number, number], ...b.rgb as [number, number, number]) < BG_KEY_HIGH) continue;
+        const inverse = a.matrix.inverse();
+        if (![[b.minX, b.minY], [b.maxX, b.minY], [b.minX, b.maxY], [b.maxX, b.maxY]]
+          .every(([x, y]) => a.el.isPointInFill(new DOMPoint(x, y).matrixTransform(inverse)))) continue;
+        b.parent = j;
+        break;
+      }
+    }
+    const defs = document.createElementNS(ns, 'defs');
+    for (let i = 0; i < shapes.length; i++) {
+      const root = shapes[i];
+      if (root.parent !== -1 || !['rect', 'circle', 'ellipse'].includes(root.el.localName) ||
+          !shapes.some((child) => child.parent === i && (isChromatic(root.rgb) || isChromatic(child.rgb)))) continue;
+      const levels = new Map<number, number>([[i, 0]]);
+      for (let j = i + 1; j < shapes.length; j++) {
+        const parentDepth = levels.get(shapes[j].parent);
+        if (parentDepth !== undefined) levels.set(j, parentDepth + 1);
+      }
+      const framed = [...levels.values()].some((depth) => depth >= 2);
+      const mask = document.createElementNS(ns, 'mask');
+      const id = `badge-${++maskIdCounter}`;
+      mask.setAttribute('id', id);
+      mask.setAttribute('maskUnits', 'userSpaceOnUse');
+      const bounds = { x: root.minX, y: root.minY, width: root.maxX - root.minX, height: root.maxY - root.minY };
+      for (const [key, value] of Object.entries(bounds)) mask.setAttribute(key, `${value}`);
+      for (const [j, depth] of levels) {
+        const shape = shapes[j];
+        const clone = shape.original.cloneNode(true) as Element;
+        clone.removeAttribute('id');
+        clone.setAttribute('transform', matrixAttribute(shape.matrix));
+        const paint = depth % 2 === (framed ? 1 : 0) ? 'white' : 'black';
+        forcePaint(clone, paint, paint);
+        if (depth === 0 && framed) {
+          clone.setAttribute('fill', 'none');
+          clone.setAttribute('stroke', 'white');
+          clone.setAttribute('stroke-width', `${2 * Math.min(bounds.width, bounds.height) * BADGE_FRAME_RATIO / Math.hypot(shape.matrix.a, shape.matrix.b)}`);
+          clone.removeAttribute('style');
+        }
+        mask.appendChild(clone);
+        if (depth > 0) shape.original.remove();
+      }
+      defs.appendChild(mask);
+      const panel = document.createElementNS(ns, 'rect');
+      for (const [key, value] of Object.entries(bounds)) panel.setAttribute(key, `${value}`);
+      panel.setAttribute('fill', TARGET_COLOR);
+      panel.setAttribute('mask', `url(#${id})`);
+      // The mask and replacement panel use the SVG root's coordinate system.
+      const parent = root.original.parentElement!;
+      const parentProbe = root.el.parentElement as unknown as SVGGraphicsElement;
+      const parentCtm = parentProbe.getCTM();
+      if (parentCtm) panel.setAttribute('transform', matrixAttribute(rootMatrix.inverse().multiply(parentCtm).inverse()));
+      parent.replaceChild(panel, root.original);
+    }
+    if (defs.childElementCount) svg.insertBefore(defs, svg.firstChild);
+  } finally {
+    probe.remove();
+  }
+}
+
 function applyDefault(svg: Element): string {
+  preserveVectorBadgeDetails(svg);
   recolorAll(svg, TARGET_COLOR, TARGET_COLOR);
 
   const hasVisibleFill = Array.from(svg.querySelectorAll('*')).some(
@@ -723,7 +996,11 @@ function rasterToMonochromeSvg(
       // transparent, then recolor what remains to the brand palette, keeping
       // alpha so edges stay smooth.
       const imageData = ctx.getImageData(0, 0, canvasW, canvasH);
-      const background = removeBackground(imageData);
+      // Preserve inset coloured marks before background keying can erase the
+      // rounded badge itself. Retry after keying for badges on a flat backdrop.
+      const badge = preserveRasterBadgeDetails(imageData);
+      const background = badge ? 'none' : removeBackground(imageData);
+      if (!badge && background === 'solid') preserveRasterBadgeDetails(imageData);
       recolorToBrandPalette(imageData, background === 'checkerboard');
       ctx.putImageData(imageData, 0, 0);
 
